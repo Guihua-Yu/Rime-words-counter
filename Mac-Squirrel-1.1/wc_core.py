@@ -432,42 +432,61 @@ bus = _CallbackBus()
 #   每天 00:00 自动把 today_count 汇合进历史，然后清零
 
 def _empty_device_node() -> dict:
-    return {"today_count": 0, "csv_offset": 0, "csv_inode": ""}
+    return {"today_count": 0, "today_hourly": {}, "csv_offset": 0, "csv_inode": ""}
 
 
-def _add_to_historical(state: dict, day_str: str, cnt: int) -> None:
-    """把 cnt 字加进历史的 daily/monthly/yearly/total。"""
+def _add_hour(hours: dict, hour: str, count: int) -> None:
+    value = int(hours.get(hour, 0)) + int(count)
+    if value > 0:
+        hours[hour] = value
+    else:
+        hours.pop(hour, None)
+
+
+def _merge_hours(hourly: dict, day: str, hours: dict) -> None:
+    if hours:
+        target = hourly.setdefault(day, {})
+        for hour, count in hours.items():
+            _add_hour(target, hour, count)
+
+
+def _add_to_historical(state: dict, day_str: str, cnt: int, hour_str: Optional[str] = None) -> None:
+    """把 cnt 字加进历史的 daily/monthly/yearly/total，并在提供小时时累计分时记录。"""
     state["daily"][day_str] = state["daily"].get(day_str, 0) + cnt
     state["monthly"][day_str[:7]] = state["monthly"].get(day_str[:7], 0) + cnt
     state["yearly"][day_str[:4]] = state["yearly"].get(day_str[:4], 0) + cnt
     state["total"] = state.get("total", 0) + cnt
+    if hour_str is not None and cnt:
+        _add_hour(state.setdefault("hourly", {}).setdefault(day_str, {}), hour_str, cnt)
 
 
 def _flush_day(state: dict, day_str: str, device_id: str) -> None:
-    """把当前设备当天的 today_count 汇合进历史，然后清零。
-
-    每个设备只负责自己的跨天结算，避免跨设备竞争和重复计数。
-    """
+    """把指定设备当天的 today_count 和 today_hourly 汇合进历史，然后清零。"""
     node = state.get("devices", {}).get(device_id)
     if node is None:
         return
     cnt = int(node.get("today_count", 0))
     if cnt > 0:
         _add_to_historical(state, day_str, cnt)
+        _merge_hours(state.setdefault("hourly", {}), day_str, node.get("today_hourly", {}))
         node["today_count"] = 0
+    node["today_hourly"] = {}
 
 
 def _migrate(raw: dict, device_id: str) -> dict:
-    """把任意旧 schema 升级到 v3。"""
+    """把任意旧 schema 升级到 v3，并补齐可选的按小时分时桶。"""
     from datetime import date as _date
     if raw.get("schema") == SCHEMA_VERSION:
+        raw.setdefault("hourly", {})
         raw.setdefault("devices", {}).setdefault(device_id, _empty_device_node())
+        for node in raw["devices"].values():
+            node.setdefault("today_hourly", {})
         return raw
 
     state: dict = {
         "schema": SCHEMA_VERSION,
         "today": _date.today().isoformat(),
-        "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
+        "daily": {}, "monthly": {}, "yearly": {}, "total": 0, "hourly": {}, "hourly": {},
         "devices": {},
     }
 
@@ -482,7 +501,7 @@ def _migrate(raw: dict, device_id: str) -> dict:
                 state["yearly"][k] = state["yearly"].get(k, 0) + int(v)
             state["total"] += int(dev_node.get("total", 0))
             state["devices"][dev_name] = {
-                "today_count": 0,
+                **_empty_device_node(),
                 "csv_offset": dev_node.get("csv_offset", 0),
                 "csv_inode": dev_node.get("csv_inode", ""),
             }
@@ -498,15 +517,17 @@ def _migrate(raw: dict, device_id: str) -> dict:
 
 
 def _aggregate(state: dict) -> dict:
-    """历史数据 + 今天各设备 today_count 加总 → 展示用的聚合视图。"""
+    """历史数据 + 今天各设备 today_count / today_hourly 加总 → 展示用的聚合视图。"""
     from datetime import date as _date
     today_str = _date.today().isoformat()
     # 只有 state["today"] 确实是今天，today_count 才计入今日
     # 否则说明 JSON 是旧的（尚未被 process_data flush），旧 today_count 不展示为今日
+    hourly = {day: dict(hours) for day, hours in state.get("hourly", {}).items()}
+    today_total = 0
     if state.get("today") == today_str:
-        today_total = sum(int(d.get("today_count", 0)) for d in state.get("devices", {}).values())
-    else:
-        today_total = 0
+        for dev in state.get("devices", {}).values():
+            today_total += int(dev.get("today_count", 0))
+            _merge_hours(hourly, today_str, dev.get("today_hourly", {}))
 
     daily = dict(state.get("daily", {}))
     monthly = dict(state.get("monthly", {}))
@@ -519,7 +540,7 @@ def _aggregate(state: dict) -> dict:
         yearly[today_str[:4]] = yearly.get(today_str[:4], 0) + today_total
         total += today_total
 
-    return {"daily": daily, "monthly": monthly, "yearly": yearly, "total": total}
+    return {"daily": daily, "monthly": monthly, "yearly": yearly, "total": total, "hourly": hourly}
 
 
 def _ensure_json(json_path: str, device_id: str) -> dict:
@@ -541,7 +562,7 @@ def _ensure_json(json_path: str, device_id: str) -> dict:
                 return {
                     "schema": SCHEMA_VERSION,
                     "today": _date.today().isoformat(),
-                    "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
+                    "daily": {}, "monthly": {}, "yearly": {}, "total": 0, "hourly": {},
                     "devices": {device_id: _empty_device_node()},
                 }
         except Exception:
@@ -552,7 +573,7 @@ def _ensure_json(json_path: str, device_id: str) -> dict:
         state = {
             "schema": SCHEMA_VERSION,
             "today": _date.today().isoformat(),
-            "daily": {}, "monthly": {}, "yearly": {}, "total": 0,
+            "daily": {}, "monthly": {}, "yearly": {}, "total": 0, "hourly": {},
             "devices": {device_id: _empty_device_node()},
         }
         with safe_file(json_path, "w") as f:
@@ -573,6 +594,34 @@ def _csv_signature(csv_path: str) -> str:
         return ""
 
 
+def _prefix_hours(csv_path: str, offset: int, today: str) -> dict:
+    """读取已消费的 CSV 前缀，一次性回填今日仍可确定的小时分布，不改动总字数。"""
+    if offset <= 0 or not os.path.exists(csv_path):
+        return {}
+    hours: dict[str, int] = {}
+    try:
+        with open(csv_path, "rb") as raw:
+            prefix = raw.read(offset)
+        lines = prefix.decode("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return {}
+    reader = csv.reader(lines)
+    header = next(reader, [])
+    if [c.strip().replace('"', "") for c in header[:2]] != ["timestamp", "chinese_count"]:
+        return {}
+    for row in reader:
+        if len(row) < 2:
+            continue
+        try:
+            ts = datetime.fromisoformat(row[0])
+            cnt = int(row[1])
+        except (ValueError, TypeError):
+            continue
+        if ts.date().isoformat() == today and cnt > 0:
+            _add_hour(hours, f"{ts.hour:02d}", cnt)
+    return hours
+
+
 # ============ 数据处理 ============
 class DataProcessor:
     """读取 CSV、累加到 JSON 的核心逻辑。线程安全。"""
@@ -581,9 +630,10 @@ class DataProcessor:
     _process_lock = threading.Lock()  # 序列化 process_data，避免重入
 
     def __init__(self, csv_path: str, json_path: str, device_id: str):
-        self.csv_path = csv_path
-        self.json_path = json_path
+        self.csv_path = os.fspath(csv_path)
+        self.json_path = os.fspath(json_path)
         self.device_id = device_id
+        self._empty_prefix = None
 
     # -------- 数据读取 --------
     def read_state(self) -> dict:
@@ -624,11 +674,23 @@ class DataProcessor:
                     pass
                 node["csv_inode"] = new_signature
 
+            backfilled = False
+            offset = int(node.get("csv_offset", 0))
+            if offset > 0 and node.get("today_count", 0) > 0 and not node.get("today_hourly"):
+                prefix_key = (new_signature, offset, state["today"])
+                if prefix_key != self._empty_prefix:
+                    hours = _prefix_hours(self.csv_path, offset, state["today"])
+                    if hours:
+                        node["today_hourly"] = hours
+                        backfilled = True
+                    else:
+                        self._empty_prefix = prefix_key
+
             new_entries = self._read_new_rows(node)
             if new_entries:
                 self._apply_entries(state, node, new_entries)
-            if new_entries or signature_changed or date_changed:
-                self._write_state(state, date_changed=date_changed)
+            if new_entries or signature_changed or date_changed or backfilled:
+                state = self._write_state(state, date_changed=date_changed)
             agg = _aggregate(state)
             if new_entries:
                 bus.emit(agg)
@@ -675,16 +737,18 @@ class DataProcessor:
         return entries
 
     def _apply_entries(self, state: dict, node: dict, entries: list[tuple[datetime, int]]) -> None:
-        """今天的字 → today_count；过去日期的字（app 跨夜未开）→ 历史。"""
+        """今天的字 → today_count / today_hourly；过去日期的字（app 跨夜未开）→ 历史。"""
         today_str = state.get("today", "")
         for ts, cnt in entries:
             day = ts.strftime("%Y-%m-%d")
+            hour = f"{ts.hour:02d}"
             if day == today_str:
                 node["today_count"] = node.get("today_count", 0) + cnt
+                _add_hour(node.setdefault("today_hourly", {}), hour, cnt)
             else:
-                _add_to_historical(state, day, cnt)
+                _add_to_historical(state, day, cnt, hour_str=hour)
 
-    def _write_state(self, state: dict, date_changed: bool = False) -> None:
+    def _write_state(self, state: dict, date_changed: bool = False) -> dict:
         """读-改-写，整体上排他锁包住，避免和其他设备同时写时丢数据。"""
         with safe_file(self.json_path, "r+") as f:
             try:
@@ -695,6 +759,7 @@ class DataProcessor:
             f.seek(0)
             json.dump(merged, f, indent=2, ensure_ascii=False)
             f.truncate()
+            return merged
 
     @staticmethod
     def _merge_states(on_disk: dict, ours: dict, owner: str, date_changed: bool = False) -> dict:
@@ -708,14 +773,19 @@ class DataProcessor:
             "monthly": dict(on_disk.get("monthly", {})),
             "yearly": dict(on_disk.get("yearly", {})),
             "total": int(on_disk.get("total", 0)),
+            "hourly": {d: dict(h) for d, h in on_disk.get("hourly", {}).items()},
             "devices": dict(on_disk.get("devices", {})),
         }
         # 历史数据：ours 已经在 on_disk 基础上累加，直接用 max 安全合并
         for key in ("daily", "monthly", "yearly"):
             for k, v in ours.get(key, {}).items():
                 result[key][k] = max(result[key].get(k, 0), int(v))
+        for day_k, ours_hours in ours.get("hourly", {}).items():
+            disk_hours = result["hourly"].setdefault(day_k, {})
+            for h_k, v in ours_hours.items():
+                disk_hours[h_k] = max(int(disk_hours.get(h_k, 0)), int(v))
         result["total"] = max(result["total"], int(ours.get("total", 0)))
-        # 跨天且磁盘还是旧日期：顺手把其他设备的 today_count 也结算进历史并清零
+        # 跨天且磁盘还是旧日期：顺手把其他设备的 today_count / today_hourly 也结算进历史并清零
         if date_changed and on_disk.get("today") != ours.get("today"):
             disk_today = on_disk.get("today", "")
             if disk_today:
@@ -725,7 +795,9 @@ class DataProcessor:
                     cnt = int(dev_node.get("today_count", 0))
                     if cnt > 0:
                         _add_to_historical(result, disk_today, cnt)
+                        _merge_hours(result["hourly"], disk_today, dev_node.get("today_hourly", {}))
                         dev_node["today_count"] = 0
+                    dev_node["today_hourly"] = {}
         # 自己的设备节点用内存版本
         my_node = ours.get("devices", {}).get(owner)
         if my_node is not None:
